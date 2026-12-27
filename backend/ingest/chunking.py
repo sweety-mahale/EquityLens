@@ -1,38 +1,35 @@
-"""Docling-based chunking for SEC HTML filings."""
+"""Structure-aware chunking for corporate filings (Markdown).
+
+Custom domain-specific chunking for Indian and corporate disclosures:
+- Extracts page numbers deterministically from ``<!-- page: N -->`` markers.
+- Tracks section hierarchy via Markdown headings (``## Heading``).
+- Prepends filing & section context to each chunk for sharper semantic retrieval.
+- Preserves Markdown table headers when large tables are split across chunks.
+- Enforces token budgeting using tiktoken cl100k_base (CHUNK_MAX_TOKENS = 512).
+"""
 
 from __future__ import annotations
 
-import json
 import re
-from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
 import tiktoken
-from docling.chunking import HybridChunker
-from docling.document_converter import DocumentConverter
-from docling_core.transforms.chunker.hierarchical_chunker import (
-    ChunkingDocSerializer,
-    ChunkingSerializerProvider,
-    HierarchicalChunker,
-)
-from docling_core.transforms.chunker.tokenizer.openai import OpenAITokenizer
-from docling_core.transforms.serializer.markdown import (
-    MarkdownParams,
-    MarkdownTableSerializer,
-)
-from ingest.sec_tables import ExtractedTable, TableRow, extract_sec_tables
 
 CHUNK_MAX_TOKENS = 512
-DOWNLOADS_DIR = Path(__file__).resolve().parents[2] / "data" / "downloads"
-MANIFEST_PATH = Path(__file__).resolve().parents[2] / "data" / "markdown" / "manifest.json"
+CHUNK_MIN_TOKENS = 8
 
-_ITEM_SECTION_RE = re.compile(r"\bItem\s+[\dA-Z.]+\b", re.IGNORECASE)
+_PAGE_SPLIT_RE = re.compile(r"(<!--\s*page:\s*(\d+)\s*-->)")
+_TABLE_SEP_RE = re.compile(r"^\|\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?$")
 
 
-class PatchedOpenAITokenizer(OpenAITokenizer):
-    """Allow tiktoken special tokens that appear in SEC filing text."""
+class Tokenizer:
+    """Token counting and budgeting using tiktoken cl100k_base."""
+
+    def __init__(self, encoding_name: str = "cl100k_base", max_tokens: int = CHUNK_MAX_TOKENS) -> None:
+        self.tokenizer = tiktoken.get_encoding(encoding_name)
+        self.max_tokens = max_tokens
 
     def count_tokens(self, text: str) -> int:
         return len(
@@ -43,16 +40,24 @@ class PatchedOpenAITokenizer(OpenAITokenizer):
             )
         )
 
-
-class MarkdownTableSerializerProvider(ChunkingSerializerProvider):
-    """Serialize tables as Markdown for 10-K financial tables."""
-
-    def get_serializer(self, doc: Any) -> ChunkingDocSerializer:
-        return ChunkingDocSerializer(
-            doc=doc,
-            table_serializer=MarkdownTableSerializer(),
-            params=MarkdownParams(compact_tables=True),
+    def split_to_token_limit(self, text: str, max_tokens: int) -> list[str]:
+        """Split a single oversized line on token boundaries."""
+        tokens = self.tokenizer.encode(
+            text=text,
+            allowed_special=set(),
+            disallowed_special=(),
         )
+        if len(tokens) <= max_tokens:
+            return [text]
+        return [
+            self.tokenizer.decode(tokens[i : i + max_tokens]).strip()
+            for i in range(0, len(tokens), max_tokens)
+            if tokens[i : i + max_tokens]
+        ]
+
+
+def build_tokenizer(max_tokens: int = CHUNK_MAX_TOKENS) -> Tokenizer:
+    return Tokenizer(max_tokens=max_tokens)
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,308 +70,111 @@ class ChunkRecord:
     chunk_metadata: dict[str, Any]
 
 
-def load_manifest_html_paths() -> dict[str, str]:
-    manifest = json.loads(MANIFEST_PATH.read_text(encoding="utf-8"))
-    paths: dict[str, str] = {}
-    for filing in manifest.get("filings", []):
-        accession = filing["accession_number"]
-        html_path = filing.get("html_local_path")
-        if not html_path:
-            html_path = str(Path(filing["local_path"]).with_suffix(".htm"))
-        paths[accession] = html_path
-    return paths
+def _base_chunk_metadata(filing_metadata: dict[str, Any]) -> dict[str, Any]:
+    """Build standardized chunk metadata dictionary with enriched market fields."""
+    return {
+        # Core Indian market & filing identification
+        "ticker": filing_metadata.get("ticker"),
+        "company_name": filing_metadata.get("company_name"),
+        "document_type": filing_metadata.get("document_type"),
+        "financial_year": filing_metadata.get("financial_year"),
+        "industry": filing_metadata.get("industry"),
+        "source": filing_metadata.get("source", "NSE"),
+        "filing_date": filing_metadata.get("filing_date"),
+    }
 
 
-def html_path_for_accession(accession_number: str) -> Path:
-    paths = load_manifest_html_paths()
-    if accession_number not in paths:
-        raise KeyError(f"Accession {accession_number} not found in {MANIFEST_PATH}")
-    html_path = DOWNLOADS_DIR / paths[accession_number]
-    if not html_path.is_file():
-        raise FileNotFoundError(f"Missing HTML file: {html_path}")
-    return html_path
+def _split_pages(markdown: str) -> list[tuple[int | None, str]]:
+    """Split markdown into (page_number, page_text) tuples."""
+    parts = _PAGE_SPLIT_RE.split(markdown)
+    if len(parts) == 1:
+        return [(1, parts[0])]
+
+    pages: list[tuple[int | None, str]] = []
+    if parts[0].strip():
+        pages.append((1, parts[0]))
+
+    i = 1
+    while i < len(parts):
+        page_num = int(parts[i + 1])
+        text = parts[i + 2]
+        pages.append((page_num, text))
+        i += 3
+    return pages
 
 
-def build_tokenizer(max_tokens: int = CHUNK_MAX_TOKENS) -> PatchedOpenAITokenizer:
-    return PatchedOpenAITokenizer(
-        tokenizer=tiktoken.get_encoding("cl100k_base"),
-        max_tokens=max_tokens,
-    )
+def _context_prefix(filing_metadata: dict[str, Any], section: str | None) -> str:
+    """Build a concise header prefix so embeddings retain filing & section identity."""
+    doc_type = filing_metadata.get("document_type")
+    doc_type = getattr(doc_type, "value", doc_type)
+    parts = [
+        str(filing_metadata.get("ticker") or "").strip(),
+        str(filing_metadata.get("financial_year") or "").strip(),
+        str(doc_type or "").strip(),
+        str(section or "").strip(),
+    ]
+    non_empty = [p for p in parts if p]
+    return f"[{' | '.join(non_empty)}]" if non_empty else ""
 
 
-def build_hybrid_chunker(
-    max_tokens: int = CHUNK_MAX_TOKENS,
-) -> HybridChunker:
-    # HybridChunker applies token-aware splits on top of HierarchicalChunker output.
-    return HybridChunker(
-        tokenizer=build_tokenizer(max_tokens=max_tokens),
-        merge_peers=True,
-        repeat_table_header=True,
-        serializer_provider=MarkdownTableSerializerProvider(),
-    )
-
-
-def build_hierarchical_chunker() -> HierarchicalChunker:
-    return HierarchicalChunker(
-        serializer_provider=MarkdownTableSerializerProvider(),
-    )
-
-
-def convert_html_to_document(html_path: Path) -> Any:
-    return DocumentConverter().convert(html_path).document
-
-
-def _page_from_chunk_meta(meta: Any) -> str | None:
-    origin = getattr(meta, "origin", None)
-    if origin is not None:
-        page_no = getattr(origin, "page_no", None)
-        if page_no is not None:
-            return str(page_no)
-
-    for item in getattr(meta, "doc_items", []):
-        prov = getattr(item, "prov", None) or []
-        for entry in prov:
-            page_no = getattr(entry, "page_no", None)
-            if page_no is not None:
-                return str(page_no)
+def _extract_table_header(block: str) -> list[str] | None:
+    """Return [header_row, separator_row] if block is a Markdown table."""
+    lines = [ln.strip() for ln in block.splitlines() if ln.strip()]
+    if len(lines) >= 2 and lines[0].startswith("|") and _TABLE_SEP_RE.match(lines[1]):
+        return [lines[0], lines[1]]
     return None
 
 
-def _section_from_chunk(meta: Any, text: str) -> str | None:
-    headings = getattr(meta, "headings", None) or []
-    if headings:
-        return " > ".join(headings)
-
-    match = _ITEM_SECTION_RE.search(text)
-    if match:
-        return match.group(0)
-    return None
-
-
-def map_chunk_record(
+def _build_chunk_record(
     *,
     chunk_index: int,
-    chunk: Any,
-    chunker: HybridChunker,
-    filing_metadata: dict[str, Any],
+    body: str,
+    prefix: str,
+    page_num: int | None,
+    section: str | None,
+    tokenizer: Tokenizer,
+    base_meta: dict[str, Any],
+    chunk_kind: str = "narrative",
 ) -> ChunkRecord:
-    contextualized = chunker.contextualize(chunk=chunk)
-    meta = chunk.meta
-    tokenizer = chunker.tokenizer
-
+    text = f"{prefix}\n{body}" if prefix else body
     return ChunkRecord(
         chunk_index=chunk_index,
-        text=contextualized,
-        page=_page_from_chunk_meta(meta),
-        section=_section_from_chunk(meta, contextualized),
-        token_count=tokenizer.count_tokens(contextualized),
+        text=text,
+        page=str(page_num) if page_num else None,
+        section=section,
+        token_count=tokenizer.count_tokens(text),
         chunk_metadata={
-            **_base_chunk_metadata(filing_metadata),
-            "chunk_kind": "narrative",
-            "raw_text": chunk.text,
-            "docling_meta": meta.export_json_dict(),
+            **base_meta,
+            "chunk_kind": chunk_kind,
+            "raw_text": body,
         },
     )
 
 
-def chunk_document(
-    html_path: Path,
-    filing_metadata: dict[str, Any],
-    *,
-    max_chunks: int | None = None,
-) -> list[ChunkRecord]:
-    html = html_path.read_text(encoding="utf-8")
-    doc = convert_html_to_document(html_path)
-    chunker = build_hybrid_chunker()
-    tables = extract_sec_tables(html)
-    used_table_indexes: set[int] = set()
-    records: list[ChunkRecord] = []
+def _group_page_paragraphs(page_text: str) -> list[tuple[str | None, str]]:
+    """Group page lines into (section_at_block, block_text) pairs."""
+    blocks: list[tuple[str | None, str]] = []
+    current_para: list[str] = []
+    current_section: str | None = None
 
-    for index, chunk in enumerate(chunker.chunk(dl_doc=doc)):
-        if max_chunks is not None and index >= max_chunks:
-            break
-        if _chunk_contains_table(chunk):
-            table = _matching_table_for_chunk(
-                chunker.contextualize(chunk=chunk),
-                tables,
-                used_table_indexes,
-            )
-            narrative_text = _narrative_text_without_tables(
-                chunker.contextualize(chunk=chunk)
-            )
-            if narrative_text:
-                records.append(
-                    ChunkRecord(
-                        chunk_index=len(records),
-                        text=narrative_text,
-                        page=_page_from_chunk_meta(chunk.meta),
-                        section=_section_from_chunk(chunk.meta, narrative_text),
-                        token_count=chunker.tokenizer.count_tokens(narrative_text),
-                        chunk_metadata={
-                            **_base_chunk_metadata(filing_metadata),
-                            "chunk_kind": "narrative",
-                            "raw_text": narrative_text,
-                            "docling_meta": chunk.meta.export_json_dict(),
-                        },
-                    )
-                )
-            if table is not None:
-                _append_table_row_records(
-                    records=records,
-                    table=table,
-                    chunker=chunker,
-                    filing_metadata=filing_metadata,
-                )
-                used_table_indexes.add(table.table_index)
-                continue
-            records.append(
-                map_chunk_record(
-                    chunk_index=len(records),
-                    chunk=chunk,
-                    chunker=chunker,
-                    filing_metadata=filing_metadata,
-                )
-            )
-            continue
-        records.append(
-            map_chunk_record(
-                chunk_index=len(records),
-                chunk=chunk,
-                chunker=chunker,
-                filing_metadata=filing_metadata,
-            )
-        )
-
-    if max_chunks is None:
-        for table in tables:
-            if table.table_index in used_table_indexes:
-                continue
-            _append_table_row_records(
-                records=records,
-                table=table,
-                chunker=chunker,
-                filing_metadata=filing_metadata,
-            )
-
-    return records
-
-
-def _append_table_row_records(
-    *,
-    records: list[ChunkRecord],
-    table: ExtractedTable,
-    chunker: HybridChunker,
-    filing_metadata: dict[str, Any],
-) -> None:
-    for row in table.rows:
-        text = _table_row_chunk_text(table, row)
-        records.append(
-            ChunkRecord(
-                chunk_index=len(records),
-                text=text,
-                page=None,
-                section=table.title,
-                token_count=chunker.tokenizer.count_tokens(text),
-                chunk_metadata={
-                    **_base_chunk_metadata(filing_metadata),
-                    "chunk_kind": "table_row",
-                    "table_index": table.table_index,
-                    "table_title": table.title,
-                    "row_label": row.label,
-                    "raw_text": text,
-                    "table": table.to_dict(),
-                },
-            )
-        )
-
-
-def _base_chunk_metadata(filing_metadata: dict[str, Any]) -> dict[str, Any]:
-    return {
-        "ticker": filing_metadata.get("ticker"),
-        "cik": filing_metadata.get("cik"),
-        "company_name": filing_metadata.get("company_name"),
-        "form": filing_metadata.get("form"),
-        "filing_date": filing_metadata.get("filing_date"),
-        "report_date": filing_metadata.get("report_date"),
-        "fiscal_year": filing_metadata.get("fiscal_year"),
-        "accession_number": filing_metadata.get("accession_number"),
-        "primary_document": filing_metadata.get("primary_document"),
-        "source_url": filing_metadata.get("source_url"),
-    }
-
-
-def _chunk_contains_table(chunk: Any) -> bool:
-    for item in getattr(chunk.meta, "doc_items", []) or []:
-        label = str(getattr(item, "label", "")).lower()
-        if "table" in label:
-            return True
-    return False
-
-
-def _matching_table_for_chunk(
-    chunk_text: str,
-    tables: list[ExtractedTable],
-    used_table_indexes: set[int],
-) -> ExtractedTable | None:
-    for table in tables:
-        if table.table_index in used_table_indexes:
-            continue
-        if _table_matches_chunk(chunk_text, table):
-            return table
-    return None
-
-
-def _table_matches_chunk(chunk_text: str, table: ExtractedTable) -> bool:
-    if not table.rows:
-        return False
-    first_row = table.rows[0]
-    if first_row.label and first_row.label in chunk_text:
-        return True
-    return any(cell.text.strip("$") in chunk_text for cell in first_row.cells if cell.text)
-
-
-def _narrative_text_without_tables(text: str) -> str:
-    lines = []
-    for line in text.splitlines():
+    for line in page_text.splitlines():
         stripped = line.strip()
-        if not stripped:
-            continue
-        if stripped.startswith("|"):
-            continue
-        lines.append(stripped)
-    return "\n".join(lines)
+        if stripped.startswith("#"):
+            if current_para:
+                blocks.append((current_section, "\n".join(current_para)))
+                current_para = []
+            current_section = stripped.lstrip("#").strip()
+            blocks.append((current_section, stripped))
+        elif not stripped:
+            if current_para:
+                blocks.append((current_section, "\n".join(current_para)))
+                current_para = []
+        else:
+            current_para.append(line)
 
-
-def _table_row_chunk_text(table: ExtractedTable, row: TableRow) -> str:
-    title = table.title or f"Table {table.table_index + 1}"
-    lines = [title]
-    if table.units:
-        lines.append(f"Units: {table.units}")
-
-    row_markdown = _markdown_for_row(table, row)
-    lines.append(row_markdown)
-    if table.footnotes:
-        lines.extend(table.footnotes)
-    return "\n".join(lines)
-
-
-def _markdown_for_row(table: ExtractedTable, row: TableRow) -> str:
-    header = "| " + " | ".join(column.label for column in table.columns) + " |"
-    separator = "| " + " | ".join("---" for _ in table.columns) + " |"
-    body = "| " + " | ".join([row.label, *[cell.text for cell in row.cells]]) + " |"
-    return "\n".join([header, separator, body])
-
-
-def chunk_document_hierarchical(html_path: Path) -> list[str]:
-    """Layout-only chunks from HierarchicalChunker (used in tests / inspection)."""
-    doc = convert_html_to_document(html_path)
-    chunker = build_hierarchical_chunker()
-    return [chunk.text for chunk in chunker.chunk(dl_doc=doc)]
-
-
-def iter_all_html_paths() -> Iterator[tuple[str, Path]]:
-    for accession, relative_path in load_manifest_html_paths().items():
-        yield accession, DOWNLOADS_DIR / relative_path
+    if current_para:
+        blocks.append((current_section, "\n".join(current_para)))
+    return blocks
 
 
 def chunk_markdown(
@@ -375,127 +183,150 @@ def chunk_markdown(
     *,
     max_chunks: int | None = None,
 ) -> list[ChunkRecord]:
-    """Chunk raw markdown text by page boundaries and token budget.
+    """Chunk raw markdown text by page boundaries, tables, and token budget.
 
     Extracts page numbers from <!-- page: N --> markers.
+    Preserves heading context and repeats Markdown table headers across splits.
     """
-    parts = re.split(r"(<!--\s*page:\s*(\d+)\s*-->)", markdown)
-    pages: list[tuple[int | None, str]] = []
-    
-    if len(parts) == 1:
-        pages.append((1, parts[0]))
-    else:
-        if parts[0].strip():
-            pages.append((1, parts[0]))
-        
-        i = 1
-        while i < len(parts):
-            page_num = int(parts[i+1])
-            text = parts[i+2]
-            pages.append((page_num, text))
-            i += 3
+    if not markdown or not markdown.strip():
+        return []
 
+    pages = _split_pages(markdown)
     records: list[ChunkRecord] = []
     tokenizer = build_tokenizer()
-    current_section = None
-    
+    last_section: str | None = None
+    base_meta = _base_chunk_metadata(filing_metadata)
+
+    def flush_chunk(
+        parts: list[str],
+        page_num: int | None,
+        section: str | None,
+        chunk_kind: str = "narrative",
+        *,
+        force_keep: bool = False,
+    ) -> bool:
+        """Emit a ChunkRecord if non-empty; return True if max_chunks reached."""
+        if not parts:
+            return False
+        body = "\n".join(parts).strip()
+        if not body:
+            return False
+        if not force_keep and tokenizer.count_tokens(body) < CHUNK_MIN_TOKENS:
+            # Skip tiny isolated noise/heading-only fragments
+            return False
+
+        prefix = _context_prefix(filing_metadata, section)
+        record = _build_chunk_record(
+            chunk_index=len(records),
+            body=body,
+            prefix=prefix,
+            page_num=page_num,
+            section=section,
+            tokenizer=tokenizer,
+            base_meta=base_meta,
+            chunk_kind=chunk_kind,
+        )
+        records.append(record)
+        return max_chunks is not None and len(records) >= max_chunks
+
     for page_num, page_text in pages:
-        lines = page_text.splitlines()
-        paragraphs: list[str] = []
-        current_para: list[str] = []
-        
-        for line in lines:
-            stripped = line.strip()
-            if stripped.startswith("#"):
-                if current_para:
-                    paragraphs.append("\n".join(current_para))
-                    current_para = []
-                current_section = stripped.lstrip("#").strip()
-                paragraphs.append(stripped)
-            elif not stripped:
-                if current_para:
-                    paragraphs.append("\n".join(current_para))
-                    current_para = []
-            else:
-                current_para.append(line)
-        if current_para:
-            paragraphs.append("\n".join(current_para))
-            
-        chunk_text_parts = []
-        chunk_tokens = 0
-        
-        for para in paragraphs:
+        raw_blocks = _group_page_paragraphs(page_text)
+        # Carry forward section from previous page when a page starts without a heading
+        blocks: list[tuple[str | None, str]] = []
+        for sec, blk in raw_blocks:
+            if sec is not None:
+                last_section = sec
+            blocks.append((sec if sec is not None else last_section, blk))
+
+        chunk_parts: list[str] = []
+        chunk_section: str | None = last_section
+
+        for block_section, para in blocks:
+            prefix = _context_prefix(filing_metadata, block_section)
+            prefix_tokens = tokenizer.count_tokens(f"{prefix}\n") if prefix else 0
+            effective_budget = max(CHUNK_MAX_TOKENS - prefix_tokens, 64)
+
+            table_header = _extract_table_header(para)
             para_tokens = tokenizer.count_tokens(para)
-            if para_tokens > CHUNK_MAX_TOKENS:
-                sub_paras = para.split("\n")
-                for sub in sub_paras:
-                    sub_tokens = tokenizer.count_tokens(sub)
-                    if chunk_tokens + sub_tokens > CHUNK_MAX_TOKENS:
-                        if chunk_text_parts:
-                            text = "\n".join(chunk_text_parts)
-                            records.append(
-                                ChunkRecord(
-                                    chunk_index=len(records),
-                                    text=text,
-                                    page=str(page_num) if page_num else None,
-                                    section=current_section,
-                                    token_count=tokenizer.count_tokens(text),
-                                    chunk_metadata={
-                                        **_base_chunk_metadata(filing_metadata),
-                                        "chunk_kind": "narrative",
-                                        "raw_text": text,
-                                    }
-                                )
-                            )
-                            if max_chunks is not None and len(records) >= max_chunks:
-                                return records
-                        chunk_text_parts = [sub]
-                        chunk_tokens = sub_tokens
-                    else:
-                        chunk_text_parts.append(sub)
-                        chunk_tokens += sub_tokens
-            elif chunk_tokens + para_tokens > CHUNK_MAX_TOKENS:
-                if chunk_text_parts:
-                    text = "\n".join(chunk_text_parts)
-                    records.append(
-                        ChunkRecord(
-                            chunk_index=len(records),
-                            text=text,
-                            page=str(page_num) if page_num else None,
-                            section=current_section,
-                            token_count=tokenizer.count_tokens(text),
-                            chunk_metadata={
-                                **_base_chunk_metadata(filing_metadata),
-                                "chunk_kind": "narrative",
-                                "raw_text": text,
-                            }
-                        )
-                    )
-                    if max_chunks is not None and len(records) >= max_chunks:
+
+            if para_tokens > effective_budget:
+                # Flush accumulated narrative before splitting an oversized block
+                if chunk_parts:
+                    if flush_chunk(chunk_parts, page_num, chunk_section):
                         return records
-                chunk_text_parts = [para]
-                chunk_tokens = para_tokens
+                    chunk_parts = []
+
+                sub_lines = [ln.strip() for ln in para.splitlines() if ln.strip()]
+                repeat_header: list[str] | None = None
+                header_tokens = 0
+                if table_header:
+                    candidate_header_tokens = tokenizer.count_tokens("\n".join(table_header))
+                    if candidate_header_tokens < effective_budget - 64:
+                        repeat_header = table_header
+                        header_tokens = candidate_header_tokens
+                        sub_lines = sub_lines[2:]
+                        chunk_parts = list(repeat_header)
+
+                piece_budget = max(effective_budget - header_tokens - 16, 32)
+                for sub in sub_lines:
+                    for piece in tokenizer.split_to_token_limit(sub, piece_budget):
+                        candidate = "\n".join(chunk_parts + [piece]) if chunk_parts else piece
+                        if tokenizer.count_tokens(candidate) > effective_budget:
+                            if chunk_parts:
+                                kind = "table" if table_header else "narrative"
+                                if flush_chunk(chunk_parts, page_num, block_section, chunk_kind=kind, force_keep=True):
+                                    return records
+                            chunk_parts = list(repeat_header) + [piece] if repeat_header else [piece]
+                        else:
+                            chunk_parts.append(piece)
+
+                if chunk_parts:
+                    kind = "table" if table_header else "narrative"
+                    if flush_chunk(chunk_parts, page_num, block_section, chunk_kind=kind, force_keep=True):
+                        return records
+                    chunk_parts = []
+                chunk_section = block_section
+                continue
+
+            candidate = "\n".join(chunk_parts + [para]) if chunk_parts else para
+            if tokenizer.count_tokens(candidate) > effective_budget:
+                if chunk_parts:
+                    if flush_chunk(chunk_parts, page_num, chunk_section):
+                        return records
+                chunk_parts = [para]
+                chunk_section = block_section
             else:
-                chunk_text_parts.append(para)
-                chunk_tokens += para_tokens
-                
-        if chunk_text_parts:
-            text = "\n".join(chunk_text_parts)
-            records.append(
-                ChunkRecord(
-                    chunk_index=len(records),
-                    text=text,
-                    page=str(page_num) if page_num else None,
-                    section=current_section,
-                    token_count=tokenizer.count_tokens(text),
-                    chunk_metadata={
-                        **_base_chunk_metadata(filing_metadata),
-                        "chunk_kind": "narrative",
-                        "raw_text": text,
-                    }
-                )
-            )
-            if max_chunks is not None and len(records) >= max_chunks:
+                if not chunk_parts:
+                    chunk_section = block_section
+                chunk_parts.append(para)
+
+        if chunk_parts:
+            if flush_chunk(chunk_parts, page_num, chunk_section, force_keep=not records):
                 return records
 
     return records
+
+
+# ---------------------------------------------------------------------------
+# Compatibility stubs for legacy callers
+# ---------------------------------------------------------------------------
+
+def chunk_document(
+    path: Path,
+    filing_metadata: dict[str, Any],
+    *,
+    max_chunks: int | None = None,
+) -> list[ChunkRecord]:
+    """Compatibility wrapper: read text file and chunk via chunk_markdown."""
+    text = path.read_text(encoding="utf-8", errors="replace")
+    return chunk_markdown(text, filing_metadata, max_chunks=max_chunks)
+
+
+def html_path_for_accession(accession_number: str) -> Path:
+    raise NotImplementedError(
+        "Legacy SEC HTML accessions are deprecated. Documents are loaded from source_documents."
+    )
+
+
+def iter_all_html_paths():
+    return iter([])
