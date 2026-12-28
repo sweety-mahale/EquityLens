@@ -7,8 +7,8 @@ from uuid import UUID
 
 from pydantic import BaseModel, Field
 
-MAX_PASSAGE_EXCERPT_CHARS = 800
-MAX_AGENT_OUTPUT_CHARS = 12_000
+MAX_PASSAGE_EXCERPT_CHARS = 2500
+MAX_AGENT_OUTPUT_CHARS = 20_000
 
 
 class SearchFilters(BaseModel):
@@ -20,11 +20,6 @@ class SearchFilters(BaseModel):
         financial_year_range: Inclusive range, e.g. ("FY2022", "FY2025").
         document_types:       List of DocumentType values to restrict results.
         industry:             Free-text industry label.
-
-    Legacy SEC filters (kept for backward compat with existing corpus):
-        ticker:       Single ticker — mapped to ``tickers`` internally.
-        fiscal_years: List of integer years — mapped to ``financial_year`` filtering.
-        form:         SEC form type (10-K, 10-Q) — mapped to ``document_types``.
     """
 
     # --- Indian-market filters ---
@@ -60,21 +55,15 @@ class RetrievedPassage(BaseModel):
     document_type: str | None = None   # e.g. "annual_report"
     financial_year: str | None = None  # e.g. "FY2025"
     filing_date: date | None = None
-    # Legacy SEC fields (kept so existing passages still work)
-    form: str | None = None
-    fiscal_year: int | None = None
-    accession_number: str | None = None
     neighbors: list[RetrievedPassage] = Field(default_factory=list)
 
 
 def _format_one_passage(passage: RetrievedPassage, *, include_neighbors: bool) -> str:
-    # Prefer Indian financial_year; fall back to legacy fiscal_year or filing_date year
+    # Prefer Indian financial_year; fall back to filing_date year
     fy = passage.financial_year or (
-        f"FY{passage.fiscal_year}" if passage.fiscal_year else (
-            f"FY{passage.filing_date.year}" if passage.filing_date else "FY?"
-        )
+        f"FY{passage.filing_date.year}" if passage.filing_date else "FY?"
     )
-    doc_type = passage.document_type or passage.form or "document"
+    doc_type = passage.document_type or "document"
     page = f" p.{passage.page}" if passage.page else ""
     section = f" ({passage.section})" if passage.section else ""
     excerpt = passage.text.strip()

@@ -22,6 +22,7 @@ def get_engine() -> Engine:
             settings.sqlalchemy_database_url,
             pool_pre_ping=True,
             pool_recycle=300,
+            connect_args={"prepare_threshold": None},
         )
         _session_factory = sessionmaker(bind=_engine, expire_on_commit=False)
     return _engine

@@ -69,3 +69,30 @@ def test_full_text_search_maps_rows_to_hits() -> None:
     assert len(hits) == 1
     assert hits[0].chunk_id == ID_B
     assert hits[0].score == pytest.approx(0.55)
+
+
+def test_build_semantic_search_sql_with_indian_filters() -> None:
+    sql = build_semantic_search_sql(
+        SearchFilters(
+            tickers=["TCS", "INFY"],
+            financial_year_range=("FY2022", "FY2025"),
+            document_types=["annual_report", "quarterly_results"],
+        )
+    )
+    assert "sd.ticker = ANY(:tickers)" in sql
+    assert "BETWEEN :fy_from_year AND :fy_to_year" in sql
+    assert "sd.document_type::text = ANY(:document_types)" in sql
+
+
+def test_full_text_search_falls_back_to_or_query_when_and_returns_few() -> None:
+    session = MagicMock()
+    session.execute.return_value.all.side_effect = [
+        [],
+        [SimpleNamespace(id=ID_A, score=0.42)],
+    ]
+
+    hits = full_text_search(session, "ebitda margin consolidated", limit=5)
+
+    assert len(hits) == 1
+    assert hits[0].chunk_id == ID_A
+    assert session.execute.call_count == 2

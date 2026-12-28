@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 import re
 
 from google import genai
@@ -53,7 +54,6 @@ _FILLER_WORDS = frozenset(
         "which",
         "who",
         "with",
-        "was",
     }
 )
 
@@ -70,6 +70,14 @@ _LOW_VALUE_FTS_WORDS = frozenset(
         "way",
         "ks",
         "k",
+    }
+)
+
+_DOC_TYPE_PHRASES = frozenset(
+    {
+        "annual report",
+        "quarterly results",
+        "investor presentation",
     }
 )
 
@@ -101,33 +109,29 @@ _KNOWN_PHRASES = (
     "digital transformation",
 )
 
-# NSE ticker → lowercase company name prefix (used to suppress company name
-# from FTS keywords when a ticker filter is already applied)
-_TICKER_COMPANY_PREFIXES: dict[str, str] = {
+# NSE/SEC ticker -> lowercase company name token prefixes (used to suppress
+# company names from FTS keywords when a ticker filter is already applied).
+_TICKER_COMPANY_PREFIXES: dict[str, tuple[str, ...]] = {
     # Large-cap Indian companies
-    "RELIANCE": "reliance",
-    "INFY": "infosys",
-    "TCS": "tata",
-    "HDFCBANK": "hdfc",
-    "ICICIBANK": "icici",
-    "WIPRO": "wipro",
-    "HINDUNILVR": "hindustan",
-    "BAJFINANCE": "bajaj",
-    "KOTAKBANK": "kotak",
-    "SBIN": "state",
-    "TATAMOTORS": "tata",
-    "ADANIPORTS": "adani",
-    "SUNPHARMA": "sun",
-    "ONGC": "ongc",
-    "NTPC": "ntpc",
-    "LT": "larsen",
-    # Legacy SEC tickers (preserved for backward compat)
-    "AAPL": "apple",
-    "AMZN": "amazon",
-    "GOOGL": "google",
-    "MSFT": "microsoft",
-    "NVDA": "nvidia",
+    "RELIANCE": ("reliance", "ril", "industries"),
+    "INFY": ("infy", "infosys"),
+    "TCS": ("tcs", "tata", "consultancy", "services"),
+    "HDFCBANK": ("hdfcbank", "hdfc", "bank"),
+    "ICICIBANK": ("icicibank", "icici", "bank"),
+    "WIPRO": ("wipro",),
+    "HINDUNILVR": ("hindunilvr", "hindustan", "unilever", "hul"),
+    "BAJFINANCE": ("bajfinance", "bajaj", "finance"),
+    "KOTAKBANK": ("kotakbank", "kotak", "mahindra", "bank"),
+    "SBIN": ("sbin", "sbi", "state", "bank"),
+    "TATAMOTORS": ("tatamotors", "tata", "motors"),
+    "ADANIPORTS": ("adaniports", "adani", "ports"),
+    "SUNPHARMA": ("sunpharma", "sun", "pharma"),
+    "ONGC": ("ongc",),
+    "NTPC": ("ntpc",),
+    "LT": ("lt", "larsen", "toubro")
 }
+
+_SHORT_DOMAIN_TOKENS = frozenset({"Q1", "Q2", "Q3", "Q4", "AI", "IT", "PE"})
 
 _SYSTEM_PROMPT = """\
 You extract search keywords for PostgreSQL full-text search over Indian corporate filing chunks.
@@ -136,7 +140,7 @@ Rules:
 - Return 3 to 5 terms. When joined with spaces, the total word count must be 5 or fewer \
 (PostgreSQL ANDs every word — extra words cause zero matches).
 - Prefer domain nouns and standard Indian financial/corporate phrases \
-(e.g. "ebitda margin", "revenue mix", "capital expenditure", "annual report").
+(e.g. "ebitda margin", "revenue mix", "capital expenditure").
   Each multi-word phrase counts toward the word limit.
 - Omit question filler and generic verbs (how, what, describe, change, drivers, across).
 - Preserve product-name and company-name casing from the query.
@@ -152,6 +156,7 @@ class FtsKeywordExtraction(BaseModel):
     )
 
 
+@lru_cache(maxsize=1)
 def _client() -> genai.Client:
     return genai.Client(api_key=settings.gemini_api_key)
 
@@ -178,24 +183,28 @@ def _normalize_terms(terms: list[str]) -> list[str]:
 def _is_company_token(token: str, filters: SearchFilters | None) -> bool:
     if filters is None or (filters.ticker is None and not filters.tickers):
         return False
-    
-    resolved_tickers = []
+
+    resolved_tickers: list[str] = []
     if filters.tickers:
         resolved_tickers = [t.upper() for t in filters.tickers]
     elif filters.ticker:
         resolved_tickers = [filters.ticker.upper()]
-        
+
+    lowered = token.removesuffix("'s").casefold()
     for t in resolved_tickers:
-        prefix = _TICKER_COMPANY_PREFIXES.get(t)
-        if prefix and token.casefold().startswith(prefix):
+        prefixes = _TICKER_COMPANY_PREFIXES.get(t)
+        if prefixes and any(lowered.startswith(p) for p in prefixes):
             return True
     return False
 
 
-def _phrases_in_query(query: str) -> list[str]:
+def _phrases_in_query(query: str, *, filters: SearchFilters | None = None) -> list[str]:
     lowered = query.casefold()
+    skip_doc_types = bool(filters and filters.document_types)
     found: list[str] = []
     for phrase in _KNOWN_PHRASES:
+        if skip_doc_types and phrase in _DOC_TYPE_PHRASES:
+            continue
         start = lowered.find(phrase)
         if start == -1:
             continue
@@ -214,7 +223,7 @@ def _capitalized_tokens(query: str, *, filters: SearchFilters | None) -> list[st
             continue
         if _is_company_token(token, filters):
             continue
-        if len(bare) <= 2:
+        if len(bare) <= 2 and bare not in _SHORT_DOMAIN_TOKENS:
             continue
         if bare[0].isupper() or re.fullmatch(r"i[A-Z][A-Za-z0-9]*", bare):
             caps.append(bare)
@@ -244,18 +253,23 @@ def _merge_fts_words(
     llm_terms: list[str],
     *,
     filters: SearchFilters | None,
+    prefer_phrases: bool = False,
 ) -> list[str]:
     caps = _capitalized_tokens(query, filters=filters)
-    phrases = _phrases_in_query(query)
+    phrases = _phrases_in_query(query, filters=filters)
     llm_words = _apply_word_budget(_flatten_term_list(llm_terms))
 
     candidates: list[str] = []
     if len(caps) >= 3:
         candidates.extend(caps)
-    else:
+        candidates.extend(llm_words)
+    elif prefer_phrases:
         candidates.extend(phrases)
         candidates.extend(caps)
-    candidates.extend(llm_words)
+        candidates.extend(llm_words)
+    else:
+        candidates.extend(caps)
+        candidates.extend(llm_words)
     return _apply_word_budget(candidates)
 
 
@@ -268,14 +282,20 @@ def _flatten_term_list(terms: list[str]) -> list[str]:
 
 def _deterministic_fallback(query: str, *, filters: SearchFilters | None) -> str:
     tokens = re.findall(r"[A-Za-z0-9][A-Za-z0-9\-/]*", query)
+    doc_type_words = (
+        {"annual", "report", "quarterly", "results", "investor", "presentation"}
+        if (filters and filters.document_types)
+        else set()
+    )
     kept: list[str] = []
     for token in tokens:
-        if token.casefold() in _FILLER_WORDS:
+        lowered = token.casefold()
+        if lowered in _FILLER_WORDS or lowered in doc_type_words:
             continue
         if _is_company_token(token, filters):
             continue
         kept.append(token)
-    words = _merge_fts_words(query, kept, filters=filters)
+    words = _merge_fts_words(query, kept, filters=filters, prefer_phrases=True)
     if not words:
         return query.strip()
     return " ".join(words)
@@ -283,18 +303,30 @@ def _deterministic_fallback(query: str, *, filters: SearchFilters | None) -> str
 
 def _build_user_message(query: str, filters: SearchFilters | None) -> str:
     parts = [f"Query: {query}"]
-    
-    resolved_tickers = []
-    if filters:
-        if filters.tickers:
-            resolved_tickers = filters.tickers
-        elif filters.ticker:
-            resolved_tickers = [filters.ticker]
-            
-    if resolved_tickers:
-        parts.append(f"Ticker filters: {', '.join(resolved_tickers)} (omit company names from terms)")
-    if filters is not None and filters.form is not None:
-        parts.append(f"Form filter: {filters.form}")
+
+    if filters is not None:
+        resolved_tickers = (
+            filters.tickers
+            if filters.tickers
+            else ([filters.ticker] if filters.ticker else [])
+        )
+        if resolved_tickers:
+            parts.append(
+                f"Ticker filters: {', '.join(resolved_tickers)} (omit company names from terms)"
+            )
+        if filters.document_types:
+            parts.append(
+                f"Document type filters: {', '.join(filters.document_types)} (omit generic document type words)"
+            )
+        if filters.financial_year is not None:
+            parts.append(f"Financial year filter: {filters.financial_year}")
+        elif filters.financial_year_range is not None:
+            parts.append(
+                f"Financial year range: {filters.financial_year_range[0]} to {filters.financial_year_range[1]}"
+            )
+        if filters.form is not None:
+            parts.append(f"Form filter: {filters.form}")
+
     return "\n".join(parts)
 
 

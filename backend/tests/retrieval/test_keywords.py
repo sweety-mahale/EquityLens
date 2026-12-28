@@ -106,3 +106,23 @@ def test_extract_fts_keywords_falls_back_when_parse_is_none(mock_client: MagicMo
 
     assert result
     assert "how" not in result.casefold().split()
+
+
+@patch("app.retrieval.keywords._client")
+def test_extract_fts_keywords_strips_indian_company_and_doc_type_when_filtered(
+    mock_client: MagicMock,
+) -> None:
+    mock_client.return_value.models.generate_content.side_effect = RuntimeError("offline")
+    query = "In Tata Consultancy Services quarterly results what was EBITDA margin and attrition?"
+    result = extract_fts_keywords(
+        query,
+        filters=SearchFilters(ticker="TCS", document_types=["quarterly_results"]),
+    )
+
+    lowered = result.casefold()
+    assert "tata" not in lowered
+    assert "consultancy" not in lowered
+    assert "services" not in lowered
+    assert "quarterly" not in lowered
+    assert "ebitda" in lowered
+    assert "margin" in lowered

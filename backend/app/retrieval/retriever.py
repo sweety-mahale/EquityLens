@@ -8,7 +8,7 @@ from uuid import UUID
 from sqlalchemy.orm import Session
 
 from app.config import settings
-from app.database.documents import get_chunks_by_ids, get_surrounding_chunks
+from app.database.documents import get_chunks_by_ids, get_surrounding_chunks_batch
 from app.database.session import get_session
 from app.retrieval.embeddings import embed_query
 from app.retrieval.fusion import reciprocal_rank_fusion
@@ -30,6 +30,9 @@ class DocumentRetriever:
         include_neighbors: bool = True,
         session: Session | None = None,
     ) -> list[RetrievedPassage]:
+        if not query or not query.strip():
+            return []
+
         resolved_top_k = top_k if top_k is not None else settings.retrieval_top_k
         resolved_candidate_k = (
             candidate_k if candidate_k is not None else settings.retrieval_candidate_k
@@ -90,22 +93,29 @@ class DocumentRetriever:
         fused_ids = [chunk_id for chunk_id, _ in fused]
         fusion_scores = {chunk_id: score for chunk_id, score in fused}
         chunks_by_id = get_chunks_by_ids(session, fused_ids)
+        ordered_anchors = [
+            chunks_by_id[cid]
+            for cid in fused_ids
+            if cid in chunks_by_id and chunks_by_id[cid].document is not None
+        ]
+
+        neighbors_by_anchor = (
+            get_surrounding_chunks_batch(
+                session,
+                ordered_anchors,
+                settings.retrieval_neighbor_radius,
+            )
+            if include_neighbors
+            else {}
+        )
 
         passages: list[RetrievedPassage] = []
         seen_neighbor_ids: set[UUID] = set(fused_ids)
 
-        for chunk_id in fused_ids:
-            chunk = chunks_by_id.get(chunk_id)
-            if chunk is None or chunk.document is None:
-                continue
-
+        for chunk in ordered_anchors:
             neighbors: list[RetrievedPassage] = []
             if include_neighbors:
-                for neighbor_chunk in get_surrounding_chunks(
-                    session,
-                    chunk_id,
-                    settings.retrieval_neighbor_radius,
-                ):
+                for neighbor_chunk in neighbors_by_anchor.get(chunk.id, []):
                     if neighbor_chunk.id in seen_neighbor_ids:
                         continue
                     if neighbor_chunk.document is None:
@@ -123,7 +133,7 @@ class DocumentRetriever:
                 _passage_from_chunk(
                     chunk,
                     chunk.document,
-                    fusion_score=fusion_scores[chunk_id],
+                    fusion_score=fusion_scores[chunk.id],
                     neighbors=neighbors,
                 )
             )
