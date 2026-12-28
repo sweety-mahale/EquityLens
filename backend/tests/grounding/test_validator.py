@@ -8,6 +8,7 @@ from app.grounding.validator import (
     CitationGroundingCase,
     CitationGroundingDecision,
     GroundingValidator,
+    extract_claim_for_citation,
     prune_unreferenced_citations,
 )
 from app.retrieval.types import RetrievedPassage
@@ -306,3 +307,62 @@ def test_prune_unreferenced_citations_removes_extra_metadata() -> None:
 
     assert [citation.citation_index for citation in pruned.citations] == [1]
     assert _validate(pruned, registry).ok
+
+
+def test_extract_claim_for_citation() -> None:
+    text = (
+        "Reliance reported strong retail growth [1]. "
+        "Oil and Gas EBITDA increased 15% [2]. "
+        "Digital Services subscriber count reached 480M [3]."
+    )
+    claim1 = extract_claim_for_citation(text, 1)
+    assert "Reliance reported strong retail growth [1]" in claim1
+    assert "Oil and Gas" not in claim1
+
+    claim2 = extract_claim_for_citation(text, 2)
+    assert "Oil and Gas EBITDA increased 15% [2]" in claim2
+    assert "Digital Services" not in claim2
+
+
+def test_claim_passed_to_judge_cases() -> None:
+    passage = _passage("Services revenue grew 12%.")
+    registry = TurnRegistry()
+    registry.register(passage)
+    judge = FakeGroundingJudge()
+    answer = GroundedAnswer(
+        answer="Services revenue grew 12% [1]. Other products remained flat.",
+        citations=[
+            Citation(
+                citation_index=1,
+                chunk_id=passage.chunk_id,
+                excerpt="Services revenue grew 12%.",
+            )
+        ],
+    )
+    result = asyncio.run(GroundingValidator(judge=judge).validate(answer, registry))
+    assert result.ok
+    assert len(judge.calls) == 1
+    case = judge.calls[0][0]
+    assert case.claim == "Services revenue grew 12% [1]."
+
+
+def test_uncited_numeric_claim_fails() -> None:
+    passage = _passage("Services revenue grew 12%.")
+    registry = TurnRegistry()
+    registry.register(passage)
+    judge = FakeGroundingJudge()
+    answer = GroundedAnswer(
+        answer="Services revenue grew 12% [1]. Operating profit reached ₹50,000 Cr.",
+        citations=[
+            Citation(
+                citation_index=1,
+                chunk_id=passage.chunk_id,
+                excerpt="Services revenue grew 12%.",
+            )
+        ],
+    )
+    result = _validate(answer, registry, judge=judge)
+    assert not result.ok
+    assert "Uncited numeric claim" in (result.error or "")
+    assert judge.calls == []
+
