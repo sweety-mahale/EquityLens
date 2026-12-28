@@ -7,6 +7,7 @@ from pathlib import Path
 from pydantic_ai import Agent, UsageLimits
 from pydantic_ai.models.google import GoogleModel
 from pydantic_ai.providers.google import GoogleProvider
+from pydantic_ai.settings import ModelSettings
 
 from app.assistant.deps import DocumentAgentDeps
 from app.assistant.outputs import GroundedAnswer
@@ -37,6 +38,7 @@ def get_document_agent() -> Agent[DocumentAgentDeps, GroundedAnswer]:
             deps_type=DocumentAgentDeps,
             output_type=GroundedAnswer,
             instructions=INSTRUCTIONS,
+            model_settings=ModelSettings(temperature=settings.gemini_agent_temperature),
             tools=[search_filings, read_chunks, read_chunk, read_surrounding_chunks],
         )
     return _document_agent
@@ -48,8 +50,21 @@ def run_document_agent(query: str, deps: DocumentAgentDeps) -> GroundedAnswer:
         model=settings.gemini_chat_model,
         request_limit=settings.gemini_agent_request_limit,
     )
+    prompt = query
+    if deps.validation_feedback:
+        prompt = (
+            f"{query}\n\n"
+            f"[CRITICAL RETRY INSTRUCTION: A previous draft answer was rejected by the grounding validator "
+            f"due to: {deps.validation_feedback}.\n"
+            f"To pass verification on this retry attempt:\n"
+            f"1. Cite ONLY statements directly supported by the retrieved chunk text.\n"
+            f"2. Remove or qualify any unsupported extrapolations or unverified claims.\n"
+            f"3. If the retrieved documents do not contain evidence for a specific part of the user's question, "
+            f"explicitly state that disclosures on that specific aspect were not found in the indexed corpus, "
+            f"rather than summarizing or guessing without direct evidence.]"
+        )
     result = get_document_agent().run_sync(
-        query,
+        prompt,
         deps=deps,
         usage_limits=UsageLimits(request_limit=settings.gemini_agent_request_limit),
     )

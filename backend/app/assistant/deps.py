@@ -35,7 +35,9 @@ class DocumentAgentDeps:
     thread_id: UUID
     user_id: UUID
     on_status: StatusCallback | None = None
+    validation_feedback: str | None = None
 
     def emit_status(self, stage: str, message: str) -> None:
         if self.on_status is not None:
             self.on_status(stage, message)
+

@@ -58,6 +58,31 @@ class RetrievedPassage(BaseModel):
     neighbors: list[RetrievedPassage] = Field(default_factory=list)
 
 
+def passage_from_chunk(
+    chunk,
+    document,
+    *,
+    fusion_score: float = 0.0,
+    neighbors: list[RetrievedPassage] | None = None,
+) -> RetrievedPassage:
+    """Build a RetrievedPassage from ORM DocumentChunk and SourceDocument."""
+    return RetrievedPassage(
+        chunk_id=chunk.id,
+        document_id=chunk.document_id,
+        chunk_index=chunk.chunk_index,
+        text=chunk.text,
+        page=chunk.page,
+        section=chunk.section,
+        fusion_score=fusion_score,
+        ticker=document.ticker,
+        company_name=document.company_name,
+        document_type=document.document_type,
+        financial_year=document.financial_year,
+        filing_date=document.filing_date,
+        neighbors=neighbors or [],
+    )
+
+
 def _format_one_passage(passage: RetrievedPassage, *, include_neighbors: bool) -> str:
     # Prefer Indian financial_year; fall back to filing_date year
     fy = passage.financial_year or (

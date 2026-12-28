@@ -14,9 +14,9 @@ from app.retrieval.embeddings import embed_query
 from app.retrieval.fusion import reciprocal_rank_fusion
 from app.retrieval.keywords import extract_fts_keywords
 from app.retrieval.queries import full_text_search, semantic_search
-from app.retrieval.types import RankedChunkHit, RetrievedPassage, SearchFilters
+from app.retrieval.types import RankedChunkHit, RetrievedPassage, SearchFilters, passage_from_chunk
 
-from app.database.models import DocumentChunk, SourceDocument
+from app.database.models import DocumentChunk
 
 
 class DocumentRetriever:
@@ -122,7 +122,7 @@ class DocumentRetriever:
                         continue
                     seen_neighbor_ids.add(neighbor_chunk.id)
                     neighbors.append(
-                        _passage_from_chunk(
+                        passage_from_chunk(
                             neighbor_chunk,
                             neighbor_chunk.document,
                             fusion_score=0.0,
@@ -130,7 +130,7 @@ class DocumentRetriever:
                     )
 
             passages.append(
-                _passage_from_chunk(
+                passage_from_chunk(
                     chunk,
                     chunk.document,
                     fusion_score=fusion_scores[chunk.id],
@@ -172,32 +172,3 @@ def _dual_search(
         semantic_future = executor.submit(semantic)
         fts_future = executor.submit(fts)
         return semantic_future.result(), fts_future.result()
-
-
-def _passage_from_chunk(
-    chunk: DocumentChunk,
-    document: SourceDocument,
-    *,
-    fusion_score: float,
-    neighbors: list[RetrievedPassage] | None = None,
-) -> RetrievedPassage:
-    return RetrievedPassage(
-        chunk_id=chunk.id,
-        document_id=chunk.document_id,
-        chunk_index=chunk.chunk_index,
-        text=chunk.text,
-        page=chunk.page,
-        section=chunk.section,
-        fusion_score=fusion_score,
-        ticker=document.ticker,
-        company_name=document.company_name,
-        # Indian-market fields (primary)
-        document_type=document.document_type,
-        financial_year=document.financial_year,
-        filing_date=document.filing_date,
-        # Legacy SEC fields (optional fallbacks)
-        form=document.form,
-        fiscal_year=document.fiscal_year,
-        accession_number=document.accession_number,
-        neighbors=neighbors or [],
-    )

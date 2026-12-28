@@ -18,43 +18,19 @@ from app.database.documents import (
     get_chunks_by_ids,
     get_surrounding_chunks,
 )
-from app.database.models import DocumentChunk, SourceDocument
+from app.database.models import DocumentChunk
 from app.database.session import get_session
-from app.retrieval.types import RetrievedPassage, SearchFilters, format_passages_for_agent
-
-
-def _passage_from_chunk(
-    chunk: DocumentChunk,
-    document: SourceDocument,
-    *,
-    fusion_score: float = 0.0,
-) -> RetrievedPassage:
-    return RetrievedPassage(
-        chunk_id=chunk.id,
-        document_id=chunk.document_id,
-        chunk_index=chunk.chunk_index,
-        text=chunk.text,
-        page=chunk.page,
-        section=chunk.section,
-        fusion_score=fusion_score,
-        ticker=document.ticker,
-        company_name=document.company_name,
-        # Indian-market fields (primary)
-        document_type=document.document_type,
-        financial_year=document.financial_year,
-        filing_date=document.filing_date,
-        # Legacy SEC fields (optional fallbacks)
-        form=document.form,
-        fiscal_year=document.fiscal_year,
-        accession_number=document.accession_number,
-        neighbors=[],
-    )
+from app.retrieval.types import RetrievedPassage, SearchFilters, format_passages_for_agent, passage_from_chunk
 
 
 def _parse_fiscal_years(raw: str | None) -> list[int] | None:
     if not raw:
         return None
-    years = [int(part.strip()) for part in raw.split(",") if part.strip()]
+    years: list[int] = []
+    for part in raw.split(","):
+        cleaned = part.strip().upper().lstrip("FY")
+        if cleaned.isdigit():
+            years.append(int(cleaned))
     return years or None
 
 
@@ -116,7 +92,7 @@ def _read_chunk_sync(deps: DocumentAgentDeps, chunk_id: UUID) -> RetrievedPassag
         if result is None:
             return None
         chunk, document = result
-        return _passage_from_chunk(chunk, document)
+        return passage_from_chunk(chunk, document)
 
 
 def _read_chunks_sync(
@@ -130,7 +106,7 @@ def _read_chunks_sync(
             chunk = chunks_by_id.get(chunk_id)
             if chunk is None or chunk.document is None:
                 continue
-            passages.append(_passage_from_chunk(chunk, chunk.document))
+            passages.append(passage_from_chunk(chunk, chunk.document))
         return passages
 
 
@@ -150,12 +126,12 @@ def _read_surrounding_sync(
             if neighbor_chunk.document is None:
                 continue
             passages.append(
-                _passage_from_chunk(neighbor_chunk, neighbor_chunk.document)
+                passage_from_chunk(neighbor_chunk, neighbor_chunk.document)
             )
         if anchor_chunk.document is not None:
             passages.insert(
                 0,
-                _passage_from_chunk(anchor_chunk, anchor_chunk.document),
+                passage_from_chunk(anchor_chunk, anchor_chunk.document),
             )
         return passages
 
@@ -273,6 +249,7 @@ async def read_chunks(ctx: RunContext[DocumentAgentDeps], chunk_ids: list[str]) 
 
     if not parsed_ids:
         return "Error: chunk_ids must include at least one UUID."
+    parsed_ids = parsed_ids[:15]
 
     passages = await _run_tool(
         ctx.deps,
@@ -305,6 +282,7 @@ async def read_surrounding_chunks(
     )
     if resolved_radius < 1:
         return "Error: radius must be 1 or greater."
+    resolved_radius = min(resolved_radius, 5)
 
     passages = await _run_tool(
         ctx.deps,
