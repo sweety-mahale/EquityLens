@@ -13,16 +13,15 @@ def _passage(**overrides: object) -> RetrievedPassage:
         "chunk_id": CHUNK_ID,
         "document_id": UUID("00000000-0000-0000-0000-000000000100"),
         "chunk_index": 3,
-        "text": "iPhone and Services revenue increased year over year.",
+        "text": "Digital Services and Retail revenue increased year over year.",
         "page": "24",
-        "section": "Item 7",
+        "section": "MD&A",
         "fusion_score": 0.032,
-        "ticker": "AAPL",
-        "company_name": "Apple Inc.",
-        "form": "10-K",
-        "filing_date": date(2024, 10, 31),
-        "fiscal_year": 2024,
-        "accession_number": "0000320193-24-000123",
+        "ticker": "RELIANCE",
+        "company_name": "Reliance Industries Ltd.",
+        "document_type": "annual_report",
+        "financial_year": "FY2024",
+        "filing_date": date(2024, 7, 19),
         "neighbors": [],
     }
     defaults.update(overrides)
@@ -31,9 +30,9 @@ def _passage(**overrides: object) -> RetrievedPassage:
 
 def test_format_passages_for_agent_includes_metadata_and_chunk_id() -> None:
     output = format_passages_for_agent([_passage()])
-    assert "AAPL 10-K FY2024 p.24 (Item 7)" in output
+    assert "RELIANCE annual_report FY2024 p.24 (MD&A)" in output
     assert str(CHUNK_ID) in output
-    assert "iPhone and Services revenue" in output
+    assert "Digital Services and Retail revenue" in output
 
 
 def test_format_passages_for_agent_empty() -> None:

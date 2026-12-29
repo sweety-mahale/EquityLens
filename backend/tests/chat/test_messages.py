@@ -131,31 +131,31 @@ def test_citation_parts_from_grounded_answer() -> None:
         chunk_id=chunk_id,
         document_id=uuid.uuid4(),
         chunk_index=0,
-        text="AWS operating income grew.",
+        text="Retail operating income grew.",
         page="8",
         section=None,
         fusion_score=0.4,
-        ticker="AMZN",
-        company_name="Amazon.com, Inc.",
-        form="10-K",
+        ticker="RELIANCE",
+        company_name="Reliance Industries Ltd.",
+        document_type="annual_report",
+        financial_year="FY2024",
         filing_date=date(2024, 2, 2),
-        fiscal_year=2023,
-        accession_number="0001018724-24-000008",
     )
     registry = TurnRegistry()
     registry.register(passage)
     answer = GroundedAnswer(
-        answer="AWS income grew [1].",
+        answer="Retail income grew [1].",
         citations=[
             Citation(
                 citation_index=1,
                 chunk_id=chunk_id,
-                excerpt="AWS operating income grew.",
+                excerpt="Retail operating income grew.",
             )
         ],
     )
     parts = citation_parts_from_grounded_answer(answer, registry)
-    assert parts[0].data.form == "10-K"
+    assert parts[0].data.form == "annual_report"
+    assert parts[0].data.document_type == "annual_report"
     assert parts[0].data.citation_index == 1
 
 

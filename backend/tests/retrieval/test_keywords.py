@@ -25,20 +25,21 @@ def _mock_parse_response(terms: list[str]) -> MagicMock:
 @patch("app.retrieval.keywords._client")
 def test_extract_fts_keywords_returns_llm_terms(mock_client: MagicMock) -> None:
     mock_client.return_value.models.generate_content.return_value = _mock_parse_response(
-        ["data center", "demand", "customer concentration"]
+        ["cloud revenue", "demand", "customer concentration"]
     )
 
-    result = extract_fts_keywords(LONG_NVDA_QUERY, filters=SearchFilters(ticker="NVDA"))
+    query = "How did Tata Consultancy Services describe demand drivers and customer concentration for its cloud business?"
+    result = extract_fts_keywords(query, filters=SearchFilters(ticker="TCS"))
 
     words = result.split()
     assert len(words) <= 5
     assert "demand" in result.casefold()
-    assert "center" in result.casefold()
-    assert "nvidia" not in result.casefold()
+    assert "cloud" in result.casefold()
+    assert "tata" not in result.casefold()
     call_kwargs = mock_client.return_value.models.generate_content.call_args.kwargs
     user_message = call_kwargs["contents"]
-    assert "Ticker filters: NVDA" in user_message
-    assert LONG_NVDA_QUERY in user_message
+    assert "Ticker filters: TCS" in user_message
+    assert query in user_message
 
 
 @patch("app.retrieval.keywords._client")
